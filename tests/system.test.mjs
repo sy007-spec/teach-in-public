@@ -72,6 +72,75 @@ async function fixture(options={}){const runtime=fs.mkdtempSync(path.join(os.tmp
  function client(autoSecurity=true){const email=uid()+'@example.test';const cookies={};let csrf='';return {async request(url,method='GET',body,extra={}){if(url==='/api/access'&&body&&body.contact===undefined&&body.email===undefined)body={...body,contact:email};const r=await fetch(base+url,{method,headers:{cookie:Object.entries(cookies).map(([k,v])=>k+'='+v).join('; '),'content-type':'application/json',...(method!=='GET'?{'x-csrf-token':csrf}:{}),...extra},body:body===undefined?undefined:JSON.stringify(body)});for(const h of r.headers.getSetCookie()){const [kv]=h.split(';');const at=kv.indexOf('=');cookies[kv.slice(0,at)]=kv.slice(at+1)}const data=r.headers.get('content-type')?.startsWith('image/')?Buffer.from(await r.arrayBuffer()):await r.json();if(data.csrf)csrf=data.csrf;if(autoSecurity&&url==='/api/access'&&data.security)return this.request('/api/security/complete','POST',{mode:'password',secret:'test-security-password-987',confirm:'test-security-password-987'});return {status:r.status,data,headers:r.headers}},async session(){return this.request('/api/session')},async login(){await this.session();return this.request('/api/admin/login','POST',{username:'admin',password})},async select(code='PAMM',name='Learner'){await this.session();return this.request('/api/access','POST',{code,name,consent:true})}}}
  return {...app,client,base,async cleanup(){await app.close();fs.rmSync(runtime,{recursive:true,force:true})}}}
 
+test('course management protocol drives the scoped lifecycle and protects drafts, receipts and other courses',async()=>{
+ const {source}=await import('./fixtures/markdown.mjs');
+ const f=await fixture(),other=await fixture();
+ try {
+  const admin=f.client();await admin.login();
+  const endpoint='/api/agent/v1/course-management',course='integration-draft',title={zh:'客户验收',en:'Customer acceptance'};
+  const manifest=(await admin.request(endpoint)).data;
+  assert.equal(manifest.version,1);
+  const issue=async scopes=>(await admin.request('/api/admin/agents','POST',{courses:[course],scopes,hours:1})).data;
+  const author=await issue(['course:read','course:create','course:write']);
+  const request=async(operation,input={},key=crypto.randomUUID(),token=author.token,base=f.base)=>{
+   const response=await fetch(base+endpoint,{method:'POST',headers:{'content-type':'application/json',
+    ...(key?{'idempotency-key':key}:{}),...(token?{authorization:'Bearer '+token}:{})},body:JSON.stringify({operation,input})});
+   return {status:response.status,data:await response.json(),replayed:response.headers.get('idempotency-replayed')};
+  };
+  assert.equal((await request('list',{},null,'')).status,401);
+  assert.equal((await request('list',{},null,author.token,other.base)).status,401);
+  assert.equal((await request('create',{id:course,title},null)).status,400);
+  assert.equal((await request('create',{id:'other-course',title})).status,403);
+  const creation=await request('create',{id:course,title},'create-test-01');
+  assert.deepEqual(creation.data,{id:course});
+  assert.equal(creation.status,201);
+  assert.equal((await request('create',{id:course,title},'create-test-01')).replayed,'true');
+  assert.equal((await request('create',{id:course,title:{zh:'不同',en:'Different'}},'create-test-01')).status,409);
+  assert.equal((await request('inspect',{course:'pamm'})).status,403);
+  assert.deepEqual((await request('list')).data.map(c=>c.id),[course]);
+  assert.equal((await request('inspect',{course})).data.published,0);
+  const brief=(await request('brief',{course})).data;
+  assert.equal((await request('saveBrief',{course,baseUpdated:brief.updated,zh:'项目说明',en:'Project brief'})).status,200);
+  assert.equal((await request('brief',{course})).data.auto,false);
+  const link=await request('addLink',{course,title,url:'https://example.test/help'});
+  assert.equal(link.status,201);
+  assert.equal((await request('links',{course})).data.length,1);
+  assert.equal((await request('removeLink',{course,id:link.data.id})).status,200);
+  const r1=await request('saveMaterial',{course,baseVersion:0,material:testMaterial()});
+  assert.equal(r1.data.version,1);
+  const preview=await request('preview',{course,baseVersion:1,markdown:source()},null);
+  assert.equal(preview.data.summary.warnings.length,0);
+  assert.equal((await request('inspect',{course})).data.draft,1);
+  const r2=await request('upload',{course,baseVersion:1,markdown:source()});
+  assert.equal(r2.status,201);
+  assert.equal(r2.data.revision,2);
+  assert.equal((await request('upload',{course,baseVersion:1,markdown:source()})).status,409);
+  assert.equal((await request('material',{course,version:2})).data.version,2);
+  assert.match((await request('source',{course,version:2,language:'zh'})).data.markdown,/training:language zh/);
+  assert.equal((await request('revisions',{course})).data.items.length,2);
+  assert.equal((await request('tracks',{course})).data[0].id,'v1');
+  const publish={course,businessVersion:'v1',version:2,confirmMarkdown:true,basePublished:0};
+  assert.equal((await request('publish',publish)).status,403);
+  const maint=(await issue(['course:publish','course:maintain'])).token;
+  const op=(n,data)=>request(n,data,crypto.randomUUID(),maint);
+  assert.equal((await op('publish',{...publish,inheritAccessFrom:'pamm'})).status,400);
+  assert.equal((await op('publish',publish)).status,200);
+  assert.equal((await op('publish',publish)).status,409);
+  assert.equal((await op('publicationScope',{course,businessVersion:'v1',revisions:[2],currentRevision:2,basePublished:2,baseRevisions:[2]})).status,200);
+  assert.equal((await op('trackVisibility',{course,businessVersion:'v1',visibility:'public'})).status,200);
+  assert.equal((await op('defaultTrack',{course,businessVersion:'v1'})).status,200);
+  assert.equal((await op('restrictRevision',{course,version:1})).status,200);
+  assert.equal((await op('patchCourse',{course,title:{zh:'更新',en:'Updated'},enabled:false})).status,200);
+  assert.equal((await request('inspect',{course})).data.enabled,0);
+  assert.equal((await op('removeRevision',{course,revision:2})).status,409);
+  assert.equal((await op('removeRevision',{course,revision:1})).status,200);
+  assert.equal((await request('source',{course,version:1})).status,404);
+  assert.equal((await request('create',{id:course,title},'unrelated',maint)).status,403);
+  await admin.request('/api/admin/agents','DELETE',{id:author.id});
+  assert.equal((await request('inspect',{course})).status,401);
+ }finally{await f.cleanup();await other.cleanup()}
+});
+
 test('synthetic fixture has 28 paired pages and valid stable IDs',()=>{const material=testMaterial();validateMaterial(material);assert.deepEqual(material.lessons.map(l=>l.pages.length),[9,10,9]);for(const p of material.lessons.flatMap(l=>l.pages)){assert(p.body.en.length>200);assert(p.speaker.en.length>70)}assert.throws(()=>validateMaterial({lessons:[]}));assert(ipMatches('203.0.113.9','203.0.113.0/24'));assert(!ipMatches('203.0.114.9','203.0.113.0/24'));assert(ipMatches('2001:db8::1','2001:db8::/32'));assert.deepEqual(dateRange('2026-10-31','2026-10-31'),['2026-10-30T16:00:00.000Z','2026-10-31T16:00:00.000Z']);assert.throws(()=>dateRange('2026-02-31','2026-03-01'))});
 
 test('case-insensitive code selects course; no content before approval; request bound to device',async()=>{const f=await fixture();try{const a=f.client(),b=f.client(),admin=f.client();assert.equal((await a.select('PaMm')).status,200);assert.equal((await a.request('/api/course')).status,403);assert.equal((await a.request('/api/admin/material?course=pamm')).status,403);const missing=await fetch(f.base+'/content/pamm.json');assert.equal(missing.status,404);const r=await a.request('/api/requests','POST',{}),duplicate=await a.request('/api/requests','POST',{});assert.equal(r.data.id,duplicate.data.id);await b.select();assert.equal((await admin.login()).status,200);const approval=await admin.request('/api/admin/requests','POST',{id:r.data.id,status:'approved',hours:168});assert.equal(approval.status,200);const material=await a.request('/api/course');assert.equal(material.status,200);assert(!('speaker' in material.data.material.lessons[0].pages[0]));assert.equal((await b.request('/api/course')).status,403);await admin.request('/api/admin/revoke','POST',{id:r.data.id});assert.equal((await a.request('/api/course')).status,403);const forged=await b.request('/api/session','GET',undefined,{'x-real-ip':'203.0.113.9','x-forwarded-for':'203.0.113.9'});assert.equal(forged.data.ip,'127.0.0.1')}finally{await f.cleanup()}});

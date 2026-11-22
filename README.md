@@ -2,6 +2,8 @@
 
 课程内容的统一账户 MFA 与短期凭证接入见 [课程 API 授权](CONTENT_ACCESS_SPEC.md)。连接授权与独立书籍成果使用授权分开管理；部署方须配置可信统一身份后方可批准接入。
 
+课程所有者在「管理 → 大模型智能体访问」发放限定课程和期限的令牌。外部智能体使用 `GET /api/agent/v1/course-management` 发现能力，使用同一路径的 `POST` 管理课程。接入规范和提示词在 [IMPROVES 规则子库](rules/improves/COURSE-AGENT.md) 维护。读者授权仍使用课堂的现有管理流程。
+
 Open-source online PPT, with course access under your control.
 
 MIT-licensed, self-hosted software for bilingual teaching, course access approval, discussions, notes and time-limited reading links. Optional [managed hosting](https://training.seii.top/) is a separate service; self-hosted installations have no hosting subscription requirement. Dependencies retain their own licenses.

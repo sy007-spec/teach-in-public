@@ -44,6 +44,7 @@ import {fileURLToPath} from 'node:url';
 import {openStore} from './store.mjs';
 import {roleService} from './roles.mjs';
 import {businessVersions} from './business-versions.mjs';
+import {courseAgent,courseAgentPath,courseAgentManifest,courseAgentScopes} from './course-agent.mjs';
 import {materialRevisions} from './material-revisions.mjs';
 import {feedback} from './feedback.mjs';
 import {languageForIp} from './locale.mjs';
@@ -118,7 +119,7 @@ export function createApp(options={}){
  const classroomSession={admin:true,user_id:'lark-classroom',delegatedVersionActor:'lark:classroom'};
  // Course key description: public intro, scope for drafts and for the classroom assistant. Every saved revision may refresh it.
  const briefs=courseBriefs(store,{hosting:options.hosting,quota,fetcher:options.aiFetch,schedule:options.briefSchedule,material:(id,v)=>revisions.source(store.get('SELECT * FROM courses WHERE id=?',id),v,classroomSession).markdown});
- {const upload=revisions.upload;revisions.upload=(c,body,s,a)=>{const r=upload(c,body,s,a);if(!body.preview&&r?.version)briefs.onRevision(c.id,r.version);return r}}
+ {const upload=revisions.upload;revisions.upload=(c,body,s,a)=>{const r=upload(c,body,s,a);if(!body.preview&&r?.version&&!a.startsWith('agent:'))briefs.onRevision(c.id,r.version);return r}}
  // Feishu/Lark classroom assistant: a paid hosting add-on. The private lark-feishu-assist module is injected by the hosting
  // platform (options.larkAssist); without it, or while the classroom has not enabled the add-on, only the free cards remain.
  const larkAssist=options.larkAssist||null;
@@ -184,6 +185,47 @@ export function createApp(options={}){
  const searchCourse=courseSearch(store,{knowledge,discussionScope,discussions,tutor});
  const searchAssistant=courseSearchAssistant(store,{search:searchCourse,knowledge,discussionScope,modelPool:models,hosting:options.hosting,quota,fetcher:options.aiFetch});
  const feedbackRoutes=feedback(store,{pageFor,questionPageFor,business,discussions});
+ function dispatchCourse(p,method,body,params,s,respond){
+  if(p==='/api/admin/courses'&&method==='GET')return respond(200,courses());
+  if(p==='/api/admin/courses'&&method==='POST')return respond(201,createCourse(body,s));
+  if(p==='/api/admin/course'&&method==='PATCH'){
+   const c=store.get('SELECT id FROM courses WHERE id=?',body.id);if(!c)fail(404,'Course not found');
+   if(body.title!==undefined&&!['zh','en'].every(lang=>typeof body.title?.[lang]==='string'&&body.title[lang].trim()&&body.title[lang].length<=160))fail(400,'Provide a bilingual course title');
+   return store.transaction(()=>{
+    if(body.code){const code=normalizeCode(body.code);if(code.length<3||code.length>100)fail(400,'Invalid course code');const lookup=digest(store.setting('codeKey')+code);if(store.get('SELECT id FROM courses WHERE code_lookup=? AND id<>?',lookup,c.id))fail(409,'Code already assigned');store.run('UPDATE courses SET code_hash=?,code_lookup=? WHERE id=?',passwordHash(code),lookup,c.id);displayCodes.remember(c.id,code);store.run('UPDATE sessions SET course_id=NULL WHERE course_id=? AND admin=0',c.id)}
+    if(typeof body.enabled==='boolean')store.run('UPDATE courses SET enabled=? WHERE id=?',body.enabled?1:0,c.id);
+    if(body.title!==undefined)store.run('UPDATE courses SET title=? WHERE id=?',JSON.stringify({zh:body.title.zh.trim(),en:body.title.en.trim()}),c.id);
+    audit(s,'course.updated',{id:c.id,codeChanged:!!body.code,enabled:body.enabled,titleChanged:body.title!==undefined});
+    return respond(200,{ok:true});
+   });
+  }
+  if(p==='/api/admin/material-source'&&method==='GET'){const c=store.get('SELECT * FROM courses WHERE id=?',params.get('course'));if(!c)fail(404,'Course not found');return respond(200,revisions.source(c,Number(params.get('version')),s,params.get('language')))}
+  if(p==='/api/admin/revisions'&&method==='GET'){const c=store.get('SELECT * FROM courses WHERE id=?',params.get('course'));if(!c)fail(404,'Course not found');return respond(200,{items:revisions.list(c),defaultBusiness:business.defaultId(c),tracks:business.list(c,true).map(b=>({...b,visibleRevisions:business.history({...c,businessId:b.id}).map(v=>v.version)}))})}
+  if(p==='/api/admin/revisions'&&method==='DELETE'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');return respond(200,revisions.remove(c,body.revision,actor(s)))}
+  if(p==='/api/admin/default-business'&&method==='PUT'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');const track=business.list(c).find(b=>b.id===body.businessVersion);if(!track)fail(409,'Choose a published learner-visible business version');store.set('defaultBusiness:'+c.id,track.id);audit(s,'business-version.default',{course:c.id,businessVersion:track.id});return respond(200,{ok:true})}
+  if(p==='/api/admin/publication-scope'&&method==='PUT'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',body.course),s,body.businessVersion);if(!Array.isArray(body.revisions))fail(400,'Revisions must be an array');if(!Number.isInteger(body.currentRevision)||body.currentRevision<1||body.revisions.length>200||body.revisions.some(v=>!Number.isInteger(v)||v<1))fail(400,'Select a valid current revision and visible revisions');const selected=[...new Set([...body.revisions,body.currentRevision])];if(selected.length>200)fail(400,'Select at most 200 visible revisions');if(body.basePublished!==c.published)fail(409,'Published version changed; reload before publishing');if(body.baseRevisions&&JSON.stringify([...body.baseRevisions].sort((a,b)=>a-b))!==JSON.stringify(business.history(c).map(v=>v.version).sort((a,b)=>a-b)))fail(409,'Visible revisions changed; reload before saving');store.transaction(()=>{for(const version of selected)publishMaterial(c,{version,confirmMarkdown:true},s);store.run('DELETE FROM business_publications WHERE course_id=? AND business_id=? AND revision NOT IN ('+selected.map(()=>'?').join(',')+')',c.id,c.businessId,...selected);business.publish(c,body.currentRevision);accessGrants.snapshot(c.id,body.inheritAccessFrom,actor(s));if(c.businessId==='v1')store.run('UPDATE courses SET published=? WHERE id=?',body.currentRevision,c.id);audit(s,'material.publication-scope',{course:c.id,businessVersion:c.businessId,revisions:selected,current:body.currentRevision})});return respond(200,{ok:true})}
+  if(p==='/api/admin/business-versions'&&method==='GET'){const c=store.get('SELECT * FROM courses WHERE id=?',params.get('course'));if(!c)fail(404,'Course not found');return respond(200,business.list(c,true))}
+  if(p==='/api/admin/business-versions'&&method==='PATCH'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');business.setVisibility(c,body.businessVersion,body.visibility,actor(s));return respond(200,{ok:true})}
+  if(p==='/api/admin/material-markdown'&&method==='POST'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');return respond(body.preview?200:201,revisions.upload(c,body,s,actor(s)))}
+  if(p==='/api/admin/material'&&method==='GET'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',params.get('course')),s,params.get('businessVersion')||'v1');return respond(200,getMaterial(c,params.get('version'),s))}
+  if(p==='/api/admin/material'&&method==='PUT'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',body.course),s,body.businessVersion||'v1');return respond(200,saveMaterial(c,body,s))}
+  if(p==='/api/admin/material-private'&&method==='POST'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course),v=Number(body.version);if(!c||!store.get('SELECT version FROM versions WHERE course_id=? AND version=?',c.id,v))fail(404,'Version not found');if(c.published===v)fail(409,'Publish another version first');store.transaction(()=>{const key='privateVersions:'+c.id;store.set(key,[...new Set([...store.setting(key,[]),v])]);store.run('DELETE FROM publications WHERE course_id=? AND version=?',c.id,v);store.run('DELETE FROM business_publications WHERE course_id=? AND revision=?',c.id,v);audit(s,'material.admin-only',{course:c.id,version:v})});return respond(200,{ok:true})}
+  if(p==='/api/admin/publish'&&method==='POST'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',body.course),s,body.businessVersion||'v1');return respond(200,publishMaterial(c,body,s))}
+  if(p==='/api/admin/brief'&&(method==='GET'||method==='PUT')){
+   const c=store.get('SELECT id,draft,published FROM courses WHERE id=?',method==='GET'?params.get('course'):body.course);
+   if(!c)fail(404,'Course not found');
+   return method==='GET'?respond(200,{...briefs.describe(c.id),versions:{draft:c.draft,published:c.published}}):respond(200,briefs.save(c.id,body,actor(s)));
+  }
+  if(p==='/api/admin/links'){const result=feedbackRoutes.adminRoute(p,method,body,params,s);if(result)return respond(result.status||200,result.data)}
+  return null;
+ }
+ const activeCourseAgent=()=>!options.hosting||options.hosting.status().active;
+ const runCourseAgent=courseAgent(store,{dispatch:dispatchCourse,active:activeCourseAgent});
+ function manageHostedCourseAgent(address,method,body){
+  if(!options.hosting?.canManage(address)||method==='POST'&&!activeCourseAgent())fail(403,'Active classroom owner required for issuance');
+  if(method==='POST'&&(!Array.isArray(body.scopes)||!body.scopes.every(scope=>courseAgentScopes.includes(scope))))fail(400,'Course management scopes required');
+  return feedbackRoutes.adminRoute('/api/admin/agents',method,body,new URLSearchParams(),{user_id:'hosting:'+address}).data;
+ }
  const materialPolicy=c=>digest(JSON.stringify([business.defaultId(c),business.list(c),business.history(c)])).slice(0,16);
  const courses=()=>store.all('SELECT id,title,published,draft,enabled,created FROM courses ORDER BY created,id').map(c=>({...c,title:JSON.parse(c.title),code:displayCodes.read(c.id)}));
  function decide(id,status,actor,hours=168,whitelist=false,manual=false){const r=store.get('SELECT * FROM requests WHERE id=?',id);if(!r)fail(404,'Request not found');if(!manual&&r.status!==status&&r.status!=='pending')fail(409,'Request already decided; revoke or create a new request');const expires=status==='approved'?ttl(hours):null;store.transaction(()=>{store.run('UPDATE requests SET status=?,expires=?,actor=?,decided=? WHERE id=?',status,expires,actor,store.now(),id);if(whitelist&&status==='approved'&&!store.get('SELECT id FROM whitelist WHERE course_id=? AND cidr=?',r.course_id,r.ip))store.run('INSERT INTO whitelist VALUES(?,?,?,?,?,?)',uid(),r.course_id,r.ip,'Approved request '+id.slice(0,8),expires,store.now());store.audit(actor,'access.'+status,{id,course:r.course_id,ip:r.ip,whitelist,expires})});return {status,expires}}
@@ -228,6 +270,19 @@ export function createApp(options={}){
    if(p.startsWith('/api/content-access/')||p.startsWith('/api/content/v1/')){rate('content-access:'+clientIp(req,trustProxy),100,60000);return await contentAccess.route(req,res,session);}
    if(p==='/content-access'&&['GET','HEAD'].includes(req.method)){const target=new URL('/admin',origin);target.searchParams.set('view','contentAccess');const legacy=new URL(req.url,origin);for(const key of ['course','application'])if(legacy.searchParams.has(key))target.searchParams.set(key,legacy.searchParams.get(key));res.writeHead(302,{location:target.pathname+target.search,'cache-control':'no-store'});return res.end();}
    if(['/content-access.js','/content-access.css','/notifications.js','/notifications.css'].includes(p)&&['GET','HEAD'].includes(req.method)){return publicAsset(req,res,path.join(root,'public',p.slice(1)));}
+   if(p===courseAgentPath){
+    if(req.method==='GET')return json(res,200,courseAgentManifest());
+    if(req.method!=='POST')fail(405,'Method not allowed');
+    rate('course-agent-ip:'+clientIp(req,trustProxy),120,60000);
+    const identity=feedbackRoutes.authenticateAgent(req);
+    rate('course-agent-token:'+identity.id,90,60000);
+    const bytes=await rawBody(req,Math.min(24000000,markdownBytes(options.hosting)*12+16384));
+    let command;
+    try{command=JSON.parse(bytes.toString('utf8'))}catch{fail(400,'Invalid JSON')}
+    if(['create','preview','upload','saveMaterial'].includes(command?.operation))releaseWork=acquireWork(runtime,'upload');
+    const result=runCourseAgent(feedbackRoutes.authenticateAgent(req),command,req.headers['idempotency-key'],bytes);
+    return json(res,result.status,result.data,result.replayed?{'idempotency-replayed':'true'}:{});
+   }
    if(p.startsWith('/api/agent/')){rate('agent:'+clientIp(req,trustProxy),100,60000);let body={};if(req.method==='POST'){try{body=JSON.parse(await rawBody(req))}catch(e){if(e.status)throw e;fail(400,'Invalid JSON')}}const result=feedbackRoutes.agentRoute(req,p,req.method,body,url.searchParams);return json(res,result.status||200,result.data)}
    if(p==='/api/lark/callback'&&req.method==='POST')return await callback(req,res,await rawBody(req));
    if(p==='/vendor/mermaid.min.js'&&(req.method==='GET'||req.method==='HEAD')){if(!mermaidAsset){const raw=fs.readFileSync(path.join(root,'node_modules/mermaid/dist/mermaid.min.js'));mermaidAsset={raw,gzip:gzipSync(raw)}}const compressed=/\bgzip\b/.test(req.headers['accept-encoding']||''),body=compressed?mermaidAsset.gzip:mermaidAsset.raw;res.writeHead(200,{'content-type':'text/javascript;charset=utf-8','cache-control':'public, max-age=86400','vary':'Accept-Encoding','content-length':body.length,...(compressed?{'content-encoding':'gzip'}:{})});return res.end(req.method==='HEAD'?undefined:body)}
@@ -294,9 +349,9 @@ export function createApp(options={}){
     if(req.headers['x-learning-view']==='learner')fail(403,'Management unavailable in learner preview');
     const courseId=req.method==='GET'?url.searchParams.get('course'):body.course,c=store.get('SELECT * FROM courses WHERE id=?',courseId||'');
     if(!c||!caps(s,c).draft||options.hosting&&!options.hosting.status().active)fail(403,'需要有效的课程备课权限 / Active course author permission required');
-    if(req.method==='GET')return json(res,200,{...briefs.describe(c.id),versions:{draft:c.draft||0,published:c.published||0}});
+    if(req.method==='GET')return dispatchCourse('/api/admin/brief','GET',body,url.searchParams,s,(status,data)=>json(res,status,data));
     if(p.endsWith('/extract')&&req.method==='POST'){rate('brief-ai:'+s.user_id,6,60000);const v=Number(body.version)||c.draft||c.published;if(!v)fail(409,'课程尚无上传的修订，请直接填写关键说明 / No uploaded revision yet; write the key description yourself');return json(res,200,await briefs.extract(c.id,v,actor(s)))}
-    if(req.method==='PUT'&&p==='/api/preparation/brief')return json(res,200,briefs.save(c.id,body,actor(s)));
+    if(req.method==='PUT'&&p==='/api/preparation/brief')return dispatchCourse('/api/admin/brief','PUT',body,url.searchParams,s,(status,data)=>json(res,status,data));
     fail(405,'Method not allowed');
    }
    if(p==='/api/assist-knowledge'||p.startsWith('/api/assist-knowledge/')){
@@ -364,27 +419,17 @@ export function createApp(options={}){
     if(p==='/api/admin/users/security-reset'&&req.method==='POST')return json(res,200,security.reset(body.email,actor(s)));
     if(p==='/api/admin/users'&&req.method==='PATCH'){const name=String(body.name||'').trim();if(!name||name.length>80)fail(400,'Display name must contain 1–80 characters');if(!store.get('SELECT user_id FROM email_users WHERE user_id=?',body.id))fail(404,'User not found');store.run('UPDATE users SET name=? WHERE id=?',name,body.id);audit(s,'user.name-updated',{user:body.id});return json(res,200,{ok:true})}
     const roleResult=roles.adminRoute(p,req.method,body,s);if(roleResult)return json(res,roleResult.status||200,roleResult.data);
+    if(p==='/api/admin/agents'&&req.method==='POST'&&options.hosting&&Array.isArray(body.scopes)&&body.scopes.some(v=>courseAgentScopes.includes(v))&&(!managesHosting(s)||!activeCourseAgent()))fail(403,'Active verified classroom owner required');
+    let courseDispatched=false;
+    dispatchCourse(p,req.method,body,url.searchParams,s,(status,data)=>{courseDispatched=true;return json(res,status,data)});
+    if(courseDispatched)return;
     const extra=feedbackRoutes.adminRoute(p,req.method,body,url.searchParams,s);if(extra)return json(res,extra.status||200,extra.data);
     if(p==='/api/admin/select'&&req.method==='POST'){const c=store.get('SELECT * FROM courses WHERE id=? AND enabled=1',body.course);if(!c)fail(404,'Course not found');store.run('UPDATE sessions SET course_id=? WHERE id=?',c.id,s.id);return json(res,200,{ok:true})}
-    if(p==='/api/admin/courses'&&req.method==='GET')return json(res,200,courses());
+
     if(p==='/api/admin/inherited-access'&&req.method==='GET')return json(res,200,store.all('SELECT g.id,g.source_course,g.cidr,g.expires,g.created,u.name,e.email FROM inherited_access g JOIN users u ON u.id=g.user_id JOIN email_users e ON e.user_id=u.id WHERE g.course_id=? ORDER BY g.created DESC',url.searchParams.get('course')));
     if(p==='/api/admin/inherited-access'&&req.method==='DELETE'){const g=store.get('SELECT * FROM inherited_access WHERE id=?',body.id);if(!g)fail(404,'Access grant not found');store.run('DELETE FROM inherited_access WHERE id=?',g.id);audit(s,'course.access-snapshot-revoked',{id:g.id,course:g.course_id,user:g.user_id});return json(res,200,{ok:true})}
     if(p==='/api/admin/restore-archives'&&req.method==='GET'){const course=url.searchParams.get('course');if(!store.get('SELECT id FROM courses WHERE id=?',course||''))fail(404,'Course not found');const archiveId=url.searchParams.get('id');if(archiveId){const row=store.get('SELECT records FROM backup_restore_archives WHERE id=? AND course_id=?',archiveId,course);if(!row)fail(404,'Restore archive not found');return json(res,200,{records:JSON.parse(row.records)})}return json(res,200,{archives:store.all('SELECT id,created,length(records) bytes FROM backup_restore_archives WHERE course_id=? ORDER BY created DESC LIMIT 30',course)})}
-    if(p==='/api/admin/courses'&&req.method==='POST')return json(res,201,createCourse(body,s));
-    if(p==='/api/admin/course'&&req.method==='PATCH'){const c=store.get('SELECT * FROM courses WHERE id=?',body.id);if(!c)fail(404,'Course not found');if(body.code){const code=normalizeCode(body.code);if(code.length<3||code.length>100)fail(400,'Invalid course code');const lookup=digest(store.setting('codeKey')+code);if(store.get('SELECT id FROM courses WHERE code_lookup=? AND id<>?',lookup,c.id))fail(409,'Code already assigned');store.transaction(()=>{store.run('UPDATE courses SET code_hash=?,code_lookup=? WHERE id=?',passwordHash(code),lookup,c.id);displayCodes.remember(c.id,code);store.run('UPDATE sessions SET course_id=NULL WHERE course_id=? AND admin=0',c.id)})}if(typeof body.enabled==='boolean')store.run('UPDATE courses SET enabled=? WHERE id=?',body.enabled?1:0,c.id);audit(s,'course.updated',{id:c.id,codeChanged:!!body.code,enabled:body.enabled});return json(res,200,{ok:true})}
-    if(p==='/api/admin/material-source'&&req.method==='GET'){const c=store.get('SELECT * FROM courses WHERE id=?',url.searchParams.get('course'));if(!c)fail(404,'Course not found');return json(res,200,revisions.source(c,Number(url.searchParams.get('version')),s,url.searchParams.get('language')))}
-    if(p==='/api/admin/revisions'&&req.method==='GET'){const c=store.get('SELECT * FROM courses WHERE id=?',url.searchParams.get('course'));if(!c)fail(404,'Course not found');return json(res,200,{items:revisions.list(c),defaultBusiness:business.defaultId(c),tracks:business.list(c,true).map(b=>({...b,visibleRevisions:business.history({...c,businessId:b.id}).map(v=>v.version)}))})}
-    if(p==='/api/admin/revisions'&&req.method==='DELETE'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');return json(res,200,revisions.remove(c,body.revision,actor(s)))}
-    if(p==='/api/admin/default-business'&&req.method==='PUT'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');const track=business.list(c).find(b=>b.id===body.businessVersion);if(!track)fail(409,'Choose a published learner-visible business version');store.set('defaultBusiness:'+c.id,track.id);audit(s,'business-version.default',{course:c.id,businessVersion:track.id});return json(res,200,{ok:true})}
-    if(p==='/api/admin/publication-scope'&&req.method==='PUT'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',body.course),s,body.businessVersion);if(!Array.isArray(body.revisions))fail(400,'Revisions must be an array');if(!Number.isInteger(body.currentRevision)||body.currentRevision<1||body.revisions.length>200||body.revisions.some(v=>!Number.isInteger(v)||v<1))fail(400,'Select a valid current revision and visible revisions');const selected=[...new Set([...body.revisions,body.currentRevision])];if(selected.length>200)fail(400,'Select at most 200 visible revisions');if(body.basePublished!==c.published)fail(409,'Published version changed; reload before publishing');if(body.baseRevisions&&JSON.stringify([...body.baseRevisions].sort((a,b)=>a-b))!==JSON.stringify(business.history(c).map(v=>v.version).sort((a,b)=>a-b)))fail(409,'Visible revisions changed; reload before saving');store.transaction(()=>{for(const version of selected)publishMaterial(c,{version,confirmMarkdown:true},s);store.run('DELETE FROM business_publications WHERE course_id=? AND business_id=? AND revision NOT IN ('+selected.map(()=>'?').join(',')+')',c.id,c.businessId,...selected);business.publish(c,body.currentRevision);accessGrants.snapshot(c.id,body.inheritAccessFrom,actor(s));if(c.businessId==='v1')store.run('UPDATE courses SET published=? WHERE id=?',body.currentRevision,c.id);audit(s,'material.publication-scope',{course:c.id,businessVersion:c.businessId,revisions:selected,current:body.currentRevision})});return json(res,200,{ok:true})}
-    if(p==='/api/admin/business-versions'&&req.method==='GET'){const c=store.get('SELECT * FROM courses WHERE id=?',url.searchParams.get('course'));if(!c)fail(404,'Course not found');return json(res,200,business.list(c,true))}
-    if(p==='/api/admin/business-versions'&&req.method==='PATCH'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');business.setVisibility(c,body.businessVersion,body.visibility,actor(s));return json(res,200,{ok:true})}
-    if(p==='/api/admin/material-markdown'&&req.method==='POST'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course);if(!c)fail(404,'Course not found');return json(res,body.preview?200:201,revisions.upload(c,body,s,actor(s)))}
 
-    if(p==='/api/admin/material'&&req.method==='GET'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',url.searchParams.get('course')),s,url.searchParams.get('businessVersion')||'v1');return json(res,200,getMaterial(c,url.searchParams.get('version'),s))}
-    if(p==='/api/admin/material'&&req.method==='PUT'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',body.course),s,body.businessVersion||'v1');return json(res,200,saveMaterial(c,body,s))}
-    if(p==='/api/admin/material-private'&&req.method==='POST'){const c=store.get('SELECT * FROM courses WHERE id=?',body.course),v=Number(body.version);if(!c||!store.get('SELECT version FROM versions WHERE course_id=? AND version=?',c.id,v))fail(404,'Version not found');if(c.published===v)fail(409,'Publish another version first');store.transaction(()=>{const key='privateVersions:'+c.id;store.set(key,[...new Set([...store.setting(key,[]),v])]);store.run('DELETE FROM publications WHERE course_id=? AND version=?',c.id,v);store.run('DELETE FROM business_publications WHERE course_id=? AND revision=?',c.id,v);audit(s,'material.admin-only',{course:c.id,version:v})});return json(res,200,{ok:true})}
-    if(p==='/api/admin/publish'&&req.method==='POST'){const c=business.resolve(store.get('SELECT * FROM courses WHERE id=?',body.course),s,body.businessVersion||'v1');return json(res,200,publishMaterial(c,body,s))}
     if(p==='/api/admin/access-campaign'&&req.method==='GET')return json(res,200,campaigns.describe(url.searchParams.get('course')));
     if(p==='/api/admin/access-campaign'&&req.method==='POST')return json(res,200,campaigns.save(body,actor(s)));
     if(p==='/api/admin/requests'&&req.method==='GET')return json(res,200,personalAccess(store,url.searchParams));
@@ -450,6 +495,6 @@ export function createApp(options={}){
  });
  if(classroom&&options.scheduler!==false&&assistantEnabled())classroom.connect();
  pruneLogs(store);let timer;if(options.scheduler!==false){timer=setInterval(()=>{pruneLogs(store);lark.sync().catch(()=>{});questionCards.tick().catch(()=>{});groupQa?.tick().catch(()=>{});if(!collectionOwner())materials?.engine.processJobs().catch(()=>{});assistKb?.tick().catch(()=>{});if(classroom){if(assistantEnabled()){classroom.connect();classroom.tick().catch(()=>{})}else classroom.disconnect()}},60000);timer.unref()}
- return {server,store,deliveries,projectIdentity:principals.enter,projectAdmission:principals.admit,lark,impact,questionCards,groupQa,classroom,briefs,materials,importHostedDraft:(address,body)=>{if(!options.hosting?.canManage(address))fail(403,'Classroom owner required');const existing=store.get('SELECT id FROM courses WHERE id=?',body.id);if(existing)return existing;return createCourse(body,{admin:true,user_id:'hosting:'+address})},restoreBackup:{preview:restoreBackup.preview,apply:(...args)=>{storage.sync();return restoreBackup.apply(...args)}},hasHostingAccess:(req,res)=>managesHosting(session(req,res)),close:()=>new Promise(resolve=>{if(timer)clearInterval(timer);classroom?.disconnect();server.close(async()=>{await groupQa?.close();await questionCards.close();await knowledgeWorker.close();await assistKb?.close();store.db.close();resolve()})})};
+ return {server,store,deliveries,projectIdentity:principals.enter,projectAdmission:principals.admit,lark,impact,questionCards,groupQa,classroom,briefs,materials,manageHostedCourseAgent,importHostedDraft:(address,body)=>{if(!options.hosting?.canManage(address))fail(403,'Classroom owner required');const existing=store.get('SELECT id FROM courses WHERE id=?',body.id);if(existing)return existing;return createCourse(body,{admin:true,user_id:'hosting:'+address})},restoreBackup:{preview:restoreBackup.preview,apply:(...args)=>{storage.sync();return restoreBackup.apply(...args)}},hasHostingAccess:(req,res)=>managesHosting(session(req,res)),close:()=>new Promise(resolve=>{if(timer)clearInterval(timer);classroom?.disconnect();server.close(async()=>{await groupQa?.close();await questionCards.close();await knowledgeWorker.close();await assistKb?.close();store.db.close();resolve()})})};
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){const logs=runtimeLogs(process.env.RUNTIME_DIR||path.join(root,'runtime'));for(const level of ['log','info','warn','error','debug'])console[level]=(...args)=>logs.write(level,...args);process.on('uncaughtExceptionMonitor',e=>logs.write('fatal',e.name,e.message));const logTimer=setInterval(()=>logs.prune(),60000);logTimer.unref();const app=createApp();app.server.listen(Number(process.env.PORT||3140),process.env.HOST||'127.0.0.1',()=>console.log('CRM training listening on '+(process.env.HOST||'127.0.0.1')+':'+(process.env.PORT||3140)));for(const signal of ['SIGTERM','SIGINT'])process.once(signal,()=>app.close().then(()=>process.exit(0)))}
