@@ -259,3 +259,4 @@ dialog:has(.reading-share){width:min(560px,calc(100vw - 24px));overflow:auto}
  #app>.classroom.document-classroom{flex:1;min-height:0;overflow:hidden}
  .document-classroom .lesson-pane,.document-classroom .lesson-panes,.document-classroom .reader{flex:1;height:auto}
 }
+.course-copy{margin:0 12px;text-align:center}.course-copy-status:empty{display:none}.course-copy-status{padding:0 12px;overflow-wrap:anywhere}.course-copy-text{width:calc(100% - 24px);margin:0 12px 12px;min-height:110px}
