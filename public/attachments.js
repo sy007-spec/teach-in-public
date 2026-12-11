@@ -1,5 +1,19 @@
+import {viewImage} from './diagrams.js';
 const endpoint=id=>'/api/images?id='+encodeURIComponent(id);
-export const imageMarkup=(items=[])=>items.length?'<div class="message-images">'+items.map(x=>'<a href="'+endpoint(x.id)+'" target="_blank" rel="noopener"><img src="'+endpoint(x.id)+'" loading="lazy" alt="Image / 图片" width="'+Number(x.width)+'" height="'+Number(x.height)+'"></a>').join('')+'</div>':'';
+export const imageMarkup=(items=[])=>items.length?'<div class="message-images">'+items.map((x,index)=>'<a href="'+endpoint(x.id)+'" aria-haspopup="dialog"><img src="'+endpoint(x.id)+'" loading="lazy" alt="图片 '+(index+1)+' / Image '+(index+1)+'" width="'+Number(x.width)+'" height="'+Number(x.height)+'"></a>').join('')+'</div>':'';
+
+export function enableAttachmentViewer(){
+ document.addEventListener('click',event=>{
+  const link=event.target.closest?.('.message-images a, .markdown a');
+  if(!link||event.defaultPrevented)return;
+  const url=new URL(link.href);
+  if(url.origin!==location.origin||url.pathname!=='/api/images'||!url.searchParams.get('id'))return;
+  event.preventDefault();
+  event.stopPropagation();
+  const thumb=link.querySelector('img');
+  viewImage(url.href,thumb?.naturalWidth,thumb?.naturalHeight,thumb?.alt||link.textContent);
+ },{capture:true});
+}
 async function compress(file,crop=true){
  if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>20000000)throw Error('请选择20MB以内的 PNG/JPEG/WebP 图片 / Use PNG, JPEG or WebP under 20 MB');
  const bitmap=await createImageBitmap(file,{imageOrientation:'from-image'});try{if(bitmap.width*bitmap.height>40000000)throw Error('图片像素过大 / Image dimensions are too large');const scale=Math.min(1,1600/Math.max(bitmap.width,bitmap.height)),canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));let ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);let cropped=false;

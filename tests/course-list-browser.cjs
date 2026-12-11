@@ -20,6 +20,17 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
   assert.match(await page.locator('[data-course-open="second-course"] .course-tile-code').innerText(),/test-second/);
   assert.match(await page.locator('[data-course-open="pamm"] .course-tile-code').innerText(),/Historical code/);
   assert.equal(await page.locator('.course-tile img').count(),0);
+  await page.context().grantPermissions(['clipboard-read','clipboard-write']);
+  assert(await page.locator('[data-course-copy="pamm"]').isDisabled());
+  await page.locator('[data-course-copy="second-course"]').click();
+  await page.waitForFunction(()=>document.querySelector('[data-course-copy="second-course"]')?.nextElementSibling.textContent.includes('copied'));
+  assert.equal((await page.evaluate(()=>navigator.clipboard.readText())).replace(/\r\n/g,'\n'),'中文名称：第二门课程\nEnglish name: Second <img src=x> course\n课程口令 / Course code: test-second');
+  assert.equal(await page.locator('[data-course-open="pamm"]').getAttribute('aria-pressed'),'true');
+  await page.evaluate(()=>{window.originalClipboardWrite=navigator.clipboard.writeText.bind(navigator.clipboard);navigator.clipboard.writeText=async()=>{throw Error('blocked')}});
+  await page.locator('[data-course-copy="second-course"]').click();
+  const fallback=page.locator('.course-entry').filter({has:page.locator('[data-course-copy="second-course"]')}).locator('textarea');await fallback.waitFor({state:'visible'});assert.match(await fallback.inputValue(),/test-second/);assert.equal(await fallback.evaluate(el=>el.selectionEnd-el.selectionStart),(await fallback.inputValue()).length);
+  await page.evaluate(()=>navigator.clipboard.writeText=window.originalClipboardWrite);
+
   assert.match(await page.locator('[data-course-open="second-course"]').innerText(),/Disabled/);
   for(const width of [1440,390]){
    await page.setViewportSize({width,height:900});
