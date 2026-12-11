@@ -1,0 +1,6 @@
+import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
+import {openStore} from '../src/store.mjs';import {aiUserBudget} from '../src/ai-user-budget.mjs';
+test('AI budgets share routes, persist windows, isolate users and release concurrency safely',()=>{const runtime=fs.mkdtempSync(path.join(os.tmpdir(),'ai-budget-')),store=openStore(runtime);let now=1000;
+ try{let budget=aiUserBudget(store,{now:()=>now,minute:3,daily:4,siteDaily:6,siteConcurrent:3});const a=budget.acquire('a'),b=budget.acquire('a');assert.throws(()=>budget.acquire('a'),e=>e.status===429);const c=budget.acquire('b');assert.throws(()=>budget.acquire('c'),e=>e.status===429);a();a();b();c();budget.acquire('a')();assert.throws(()=>budget.acquire('a'),e=>e.status===429);budget=aiUserBudget(store,{now:()=>now,minute:3,daily:4,siteDaily:6});assert.throws(()=>budget.acquire('a'),e=>e.status===429);now+=60001;budget.acquire('a')();assert.throws(()=>budget.acquire('a'),e=>e.status===429);budget.acquire('b')();assert.throws(()=>budget.acquire('c'),e=>e.status===429);now+=86400000;budget.acquire('a')();
+ }finally{store.db.close();fs.rmSync(runtime,{recursive:true,force:true})}
+});
