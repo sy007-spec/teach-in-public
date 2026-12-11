@@ -9,9 +9,10 @@ export function enableAttachmentViewer(){
   const url=new URL(link.href);
   if(url.origin!==location.origin||url.pathname!=='/api/images'||!url.searchParams.get('id'))return;
   event.preventDefault();
+  event.stopPropagation();
   const thumb=link.querySelector('img');
   viewImage(url.href,thumb?.naturalWidth,thumb?.naturalHeight,thumb?.alt||link.textContent);
- });
+ },{capture:true});
 }
 async function compress(file,crop=true){
  if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>20000000)throw Error('请选择20MB以内的 PNG/JPEG/WebP 图片 / Use PNG, JPEG or WebP under 20 MB');
